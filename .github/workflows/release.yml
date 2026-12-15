@@ -8,8 +8,8 @@ on:
     inputs:
       version:
         required: false
-        default: "v1.0.0"
-        description: "Version string when triggered manually (e.g. v1.0.0)"
+        default: ""
+        description: "Version string when triggered manually (e.g. v1.1.0; defaults to v<Makefile PKG_VERSION>)"
         type: string
       publish_release:
         required: false
@@ -46,11 +46,36 @@ jobs:
             echo "HAS_SIGN_KEY=false" >> "$GITHUB_ENV"
           fi
 
+      - name: Resolve Version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VER: ${{ inputs.version }}
+        run: |
+          MK_VER=$(awk -F':=' '/^PKG_VERSION/{print $2}' Makefile | tr -d '[:space:]')
+          if [ "$EVENT_NAME" = "push" ]; then
+            RAW_VER="$REF_NAME"
+          elif [ -n "$INPUT_VER" ]; then
+            RAW_VER="$INPUT_VER"
+          else
+            RAW_VER="v${MK_VER}"
+          fi
+          PKG_VER="${RAW_VER#v}"
+          case "$PKG_VER" in
+            [0-9]*) ;;
+            *)
+              echo "::error::Invalid version string: '$RAW_VER' (expected vX.Y.Z or X.Y.Z)"
+              exit 1
+              ;;
+          esac
+          VER="v${PKG_VER}"
+          echo "BUILD_VER=$VER" >> "$GITHUB_ENV"
+          echo "Resolved build version: BUILD_VER=$VER"
+
       - name: Build Multi-Arch Binaries & OpenWrt APK/IPK
         run: |
           mkdir -p dist
-          VER="${{ github.event_name == 'push' && github.ref_name || inputs.version }}"
-          echo "BUILD_VER=$VER" >> "$GITHUB_ENV"
+          VER="${BUILD_VER}"
           for target in "linux/arm64//linux-arm64" "linux/amd64//linux-amd64" "linux/arm/7/linux-armv7" "linux/mipsle/softfloat/linux-mipsle"; do
             IFS='/' read -r goos goarch goarm label <<< "$target"
             out="dist/leigod-oss-core-${label}"
