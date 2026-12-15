@@ -1,0 +1,93 @@
+name: Build & Release leigod-oss-core
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        required: false
+        default: "v1.0.0"
+        description: "Version string when triggered manually (e.g. v1.0.0)"
+        type: string
+      publish_release:
+        required: false
+        default: false
+        description: "Publish GitHub Release after successful build"
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Prepare APK Signing Key (Optional)
+        env:
+          APK_SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+        run: |
+          if [ -n "$APK_SIGN_KEY" ]; then
+            printf '%s\n' "$APK_SIGN_KEY" > /tmp/leigod-apk.rsa
+            chmod 600 /tmp/leigod-apk.rsa
+            echo "SIGN_ARGS=--sign-key /tmp/leigod-apk.rsa" >> "$GITHUB_ENV"
+            echo "HAS_SIGN_KEY=true" >> "$GITHUB_ENV"
+          else
+            echo "SIGN_ARGS=" >> "$GITHUB_ENV"
+            echo "HAS_SIGN_KEY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Multi-Arch Binaries & OpenWrt APK/IPK
+        run: |
+          mkdir -p dist
+          VER="${{ github.event_name == 'push' && github.ref_name || inputs.version }}"
+          echo "BUILD_VER=$VER" >> "$GITHUB_ENV"
+          for target in "linux/arm64//linux-arm64" "linux/amd64//linux-amd64" "linux/arm/7/linux-armv7" "linux/mipsle/softfloat/linux-mipsle"; do
+            IFS='/' read -r goos goarch goarm label <<< "$target"
+            out="dist/leigod-oss-core-${label}"
+            if [ "$goarch" = "arm" ]; then
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
+                go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "$out" .
+            elif [ "$goarch" = "mipsle" ]; then
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOMIPS="$goarm" \
+                go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "$out" .
+            else
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+                go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "$out" .
+            fi
+            python3 build_pkg.py --binary "$out" --version "$VER" --arch "$label" --format both --out dist ${SIGN_ARGS}
+          done
+          if [ "$HAS_SIGN_KEY" = "true" ]; then
+            openssl rsa -in /tmp/leigod-apk.rsa -pubout -out dist/leigod-apk.rsa.pub 2>/dev/null || true
+            rm -f /tmp/leigod-apk.rsa
+          fi
+          (cd dist && sha256sum leigod-oss-core* > SHA256SUMS)
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: leigod-oss-core-${{ env.BUILD_VER }}
+          path: |
+            dist/leigod-oss-core*
+            dist/SHA256SUMS
+            dist/leigod-apk.rsa.pub
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.BUILD_VER }}
+          files: |
+            dist/leigod-oss-core*
+            dist/SHA256SUMS
+            dist/leigod-apk.rsa.pub
+          fail_on_unmatched_files: false
