@@ -30,9 +30,9 @@ func buildTestClientHello(sni string) []byte {
 	sniExt.Write(sniBytes)
 
 	var body bytes.Buffer
-	body.Write([]byte{0x03, 0x03}) // TLS 1.2
-	body.Write(make([]byte, 32))   // Random
-	body.WriteByte(0x00)           // SessionID len = 0
+	body.Write([]byte{0x03, 0x03})             // TLS 1.2
+	body.Write(make([]byte, 32))               // Random
+	body.WriteByte(0x00)                       // SessionID len = 0
 	body.Write([]byte{0x00, 0x02, 0x13, 0x01}) // CipherSuites
 	body.Write([]byte{0x01, 0x00})             // CompressionMethods
 	_ = binary.Write(&body, binary.BigEndian, uint16(sniExt.Len()))
@@ -92,7 +92,7 @@ w=portal.battlefield.com,*.dice.se
 		t.Fatal(err)
 	}
 
-	re := newRoutingEngine(routingModeSmart, true, rulesPath)
+	re := newRoutingEngine(routingModeSmart, true, rulesPath, baseAllowOff, hostsIgnore)
 	if re.lrs1AllowCount < 1 {
 		t.Fatalf("expected lrs1 allow rules loaded, got %d", re.lrs1AllowCount)
 	}
@@ -178,15 +178,15 @@ func TestTCPZeroByteReplayFallback(t *testing.T) {
 	}()
 
 	cfg := &coreConfig{
-		mode:        "tproxy",
-		upstream:    mock5438Ln.Addr().String(),
-		activeNode:  mock5438Ln.Addr().String(),
-		user:        "USER123456",
-		pass:        "PASS123456789012",
-		mark:        0,
-		timeout:     3 * time.Second,
-		stats:       newStatsTracker(),
-		routing:     newRoutingEngine(routingModeGeoIP, true, ""),
+		mode:       "tproxy",
+		upstream:   mock5438Ln.Addr().String(),
+		activeNode: mock5438Ln.Addr().String(),
+		user:       "USER123456",
+		pass:       "PASS123456789012",
+		mark:       0,
+		timeout:    3 * time.Second,
+		stats:      newStatsTracker(),
+		routing:    newRoutingEngine(routingModeGeoIP, true, "", baseAllowOff, hostsIgnore),
 	}
 
 	// Create a local TCP pair to act as client <-> core
@@ -230,5 +230,71 @@ func TestTCPZeroByteReplayFallback(t *testing.T) {
 	}
 	if cfg.stats.fallbackConns.Load() != 1 {
 		t.Fatalf("expected fallbackConns=1, got %d", cfg.stats.fallbackConns.Load())
+	}
+	if got := cfg.stats.accBytes.Load(); got != 0 {
+		t.Fatalf("fallback traffic must not count as ACC bytes, got %d", got)
+	}
+	if got := cfg.stats.udpAccBytes.Load(); got != 0 {
+		t.Fatalf("fallback traffic must not count as UDP ACC bytes, got %d", got)
+	}
+}
+
+func TestNotifyOnBypass(t *testing.T) {
+	directLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directLn.Close()
+	go func() {
+		conn, err := directLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	pairLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pairLn.Close()
+
+	cfg := &coreConfig{
+		mode:    "tproxy",
+		timeout: 2 * time.Second,
+		stats:   newStatsTracker(),
+		routing: newRoutingEngine(routingModeGeoIP, false, "", baseAllowOff, hostsIgnore),
+	}
+	directAddr := directLn.Addr().(*net.TCPAddr)
+	cfg.routing.addBypassCache(directAddr.String())
+
+	notified := 0
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		srvConn, err := pairLn.Accept()
+		if err != nil {
+			return
+		}
+		defer srvConn.Close()
+		cfg.handleSmartTCPNotify(srvConn.(*net.TCPConn), "127.0.0.1", "55555",
+			directAddr.IP, uint16(directAddr.Port), "", func() { notified++ })
+	}()
+
+	cliConn, err := net.Dial("tcp4", pairLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = cliConn.Write([]byte("x"))
+	_ = cliConn.Close()
+
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not finish")
+	}
+	if notified != 1 {
+		t.Fatalf("expected notify exactly once, got %d", notified)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 )
 
 func readSocks5Addr(r io.Reader) (byte, []byte, uint16, string, error) {
@@ -79,14 +80,21 @@ func (c *coreConfig) handleSocks5TCPConnect(client *net.TCPConn, atyp byte, addr
 	// In bridge (TUN) mode, apply Smart SNI routing & TCP fallback identically to TPROXY mode
 	// (while preserving direct 5438 path for exit-IP probe hosts and tproxy-mode's internal probe port).
 	if c.mode == "bridge" && !c.selftest && c.routing != nil {
-		if err := sendSocks5Reply(client, 0x00, net.IPv4zero, 0); err != nil {
-			return
-		}
 		knownHost := ""
 		if net.ParseIP(host) == nil {
 			knownHost = host
 		}
-		c.handleSmartTCP(client, srcIP, srcPort, origIP, port, knownHost)
+		replied := false
+		c.handleSmartTCPNotify(client, srcIP, srcPort, origIP, port, knownHost, func() {
+			if replied {
+				return
+			}
+			replied = true
+			_ = sendSocks5Reply(client, 0x00, net.IPv4zero, 0)
+		})
+		if !replied {
+			_ = sendSocks5Reply(client, 0x05, net.IPv4zero, 0)
+		}
 		return
 	}
 
@@ -189,13 +197,18 @@ func (c *coreConfig) handleSocks5UDPAssociate(client *net.TCPConn) {
 				if wn > 0 {
 					ce.download.Add(int64(wn))
 					c.stats.rxBytes.Add(int64(wn))
+					c.stats.accBytes.Add(int64(wn))
+					c.stats.udpAccBytes.Add(int64(wn))
 				}
 			}
 		}
 	}()
 
 	buf := make([]byte, 65535)
-	out := make([]byte, 65535+6)
+	// Domain-form requests rewrite to a longer header (ATYP + addr + port),
+	// so reserve more than the plain 6-byte prefix + SOCKS5 header.
+	out := make([]byte, 65535+64)
+	var lastRedial time.Time
 	for {
 		n, src, err := localUDP.ReadFromUDP(buf)
 		if err != nil {
@@ -209,6 +222,12 @@ func (c *coreConfig) handleSocks5UDPAssociate(client *net.TCPConn) {
 		clientUDPAddr = src
 		clientUDPMu.Unlock()
 
+		if !c.udpSessionAlive() && time.Since(lastRedial) >= time.Second {
+			lastRedial = time.Now()
+			if ra, pfx, rerr := c.getOrDialUDPSession(); rerr == nil {
+				relayAddr, prefix = ra, pfx
+			}
+		}
 		curRelay, curPrefix := c.currentUDPSession(relayAddr, prefix)
 		atyp := buf[3]
 		var pkt []byte
@@ -242,10 +261,15 @@ func (c *coreConfig) handleSocks5UDPAssociate(client *net.TCPConn) {
 		} else {
 			continue
 		}
-		wn, _ := upUDP.WriteToUDP(pkt, curRelay)
-		if wn > 0 {
+		wn, werr := upUDP.WriteToUDP(pkt, curRelay)
+		if werr != nil {
+			c.noteUDPWriteError()
+		} else if wn > 0 {
+			c.noteUDPWriteOK()
 			ce.upload.Add(int64(wn))
 			c.stats.txBytes.Add(int64(wn))
+			c.stats.accBytes.Add(int64(wn))
+			c.stats.udpAccBytes.Add(int64(wn))
 		}
 	}
 }
@@ -304,6 +328,8 @@ func (c *coreConfig) startSocks5Server() (net.Listener, error) {
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
+				// Back off on persistent errors (e.g. EMFILE) instead of spinning.
+				time.Sleep(100 * time.Millisecond)
 				continue
 			}
 			go c.handleSocks5Client(conn)

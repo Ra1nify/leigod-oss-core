@@ -59,7 +59,7 @@ def make_apk_control_gz(pkg_name: str, version: str, arch: str, data_size: int, 
         f"url = https://github.com/leigod-oss/leigod-oss-core\n"
         f"builddate = {mtime}\n"
         f"size = {data_size}\n"
-        f"arch = noarch\n"
+        f"arch = {arch}\n"
         f"origin = {pkg_name}\n"
         f"license = Apache-2.0\n"
         f"datahash = {data_sha256}\n"
@@ -101,8 +101,21 @@ def make_apk_signature_gz(control_gz: bytes, sign_key: str, mtime: int) -> bytes
     return gz_buf.getvalue()
 
 
+def build_mtime() -> int:
+    """Allow reproducible builds via SOURCE_DATE_EPOCH."""
+    return int(os.environ.get("SOURCE_DATE_EPOCH", time.time()))
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def build_apk(binary_path: str, version: str, arch: str, out_dir: str, sign_key: str = "") -> str:
-    mtime = int(time.time())
+    mtime = build_mtime()
     with open(binary_path, "rb") as fh:
         bin_bytes = fh.read()
 
@@ -125,7 +138,7 @@ def build_apk(binary_path: str, version: str, arch: str, out_dir: str, sign_key:
 
 
 def build_ipk(binary_path: str, version: str, arch: str, out_dir: str) -> str:
-    mtime = int(time.time())
+    mtime = build_mtime()
     with open(binary_path, "rb") as fh:
         bin_bytes = fh.read()
 
@@ -133,7 +146,7 @@ def build_ipk(binary_path: str, version: str, arch: str, out_dir: str) -> str:
     control_txt = (
         f"Package: leigod-oss-core\n"
         f"Version: {version}-1\n"
-        f"Architecture: all\n"
+        f"Architecture: {arch}\n"
         f"Maintainer: leigod-oss\n"
         f"License: Apache-2.0\n"
         f"Section: net\n"
@@ -160,7 +173,7 @@ def build_ipk(binary_path: str, version: str, arch: str, out_dir: str) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
-    ap.add_argument("--version", default="1.0.0")
+    ap.add_argument("--version", default="1.2.4")
     ap.add_argument("--arch", default="aarch64_generic")
     ap.add_argument("--format", choices=["apk", "ipk", "both"], default="both")
     ap.add_argument("--out", default="dist")
@@ -171,9 +184,11 @@ def main():
     if args.format in ("apk", "both"):
         p = build_apk(args.binary, ver, args.arch, args.out, args.sign_key)
         print(f"[OK] Built APK: {p} ({os.path.getsize(p)} bytes)")
+        print(f"     SHA256: {sha256_file(p)}")
     if args.format in ("ipk", "both"):
         p = build_ipk(args.binary, ver, args.arch, args.out)
         print(f"[OK] Built IPK: {p} ({os.path.getsize(p)} bytes)")
+        print(f"     SHA256: {sha256_file(p)}")
 
 
 if __name__ == "__main__":

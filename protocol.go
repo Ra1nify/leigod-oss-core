@@ -26,23 +26,32 @@ type coreConfig struct {
 	routingMode string // "smart", "geoip", or "global"
 	rulesPath   string
 	tcpFallback bool
-	tproxyAddr  string
-	socks5Addr  string
-	apiAddr     string
-	upstream    string
-	spares      []string
-	user        string
-	pass        string
-	mark        int
-	timeout     time.Duration
-	verbose     bool
-	selftest    bool
+
+	baseAllowMode string // off | fallback | always
+	hostsMode     string // ignore | bypass | block
+	tproxyAddr    string
+	socks5Addr    string
+	apiAddr       string
+	upstream      string
+	spares        []string
+	user          string
+	pass          string
+	mark          int
+	timeout       time.Duration
+	verbose       bool
+	selftest      bool
 
 	nodeMu     sync.RWMutex
 	activeNode string
 
 	udpMu   sync.RWMutex
 	udpSess *udpSession
+
+	// UDP session recovery state: dials are single-flighted by udpDialMu;
+	// only sustained write failures invalidate the shared session.
+	udpDialMu           sync.Mutex
+	udpWriteErrs        atomic.Int32
+	udpLastFailLogNanos atomic.Int64
 
 	routing *routingEngine
 	stats   *statsTracker
@@ -73,6 +82,55 @@ func (c *coreConfig) setActiveNode(node string) {
 	c.nodeMu.Lock()
 	c.activeNode = node
 	c.nodeMu.Unlock()
+	// Deliberately do NOT invalidate the shared UDP session here: the
+	// relay bound to the previous node keeps serving existing UDP flows,
+	// and the server rejects/ignores re-association while the first
+	// session is still registered. The official client likewise keeps
+	// per-peer UDP sockets alive across node failover. The session is
+	// only rebuilt after sustained write failures (see noteUDPWriteError).
+}
+
+// invalidateUDPSession marks the shared UDP relay as dead so the next packet
+// re-dials it. Only used after sustained write failures.
+func (c *coreConfig) invalidateUDPSession() {
+	c.udpMu.Lock()
+	if c.udpSess != nil {
+		c.udpSess.alive = false
+	}
+	c.udpMu.Unlock()
+}
+
+const udpWriteFailThreshold = 5
+
+// noteUDPWriteError counts consecutive UDP send failures; at the threshold
+// the shared session is invalidated once so the next packet re-dials.
+func (c *coreConfig) noteUDPWriteError() {
+	if c.udpWriteErrs.Add(1) >= udpWriteFailThreshold {
+		c.udpWriteErrs.Store(0)
+		c.invalidateUDPSession()
+	}
+}
+
+func (c *coreConfig) noteUDPWriteOK() {
+	c.udpWriteErrs.Store(0)
+}
+
+func (c *coreConfig) udpSessionAlive() bool {
+	c.udpMu.RLock()
+	defer c.udpMu.RUnlock()
+	return c.udpSess != nil && c.udpSess.alive
+}
+
+func (c *coreConfig) logUDPDialFailure(err error) {
+	now := time.Now().UnixNano()
+	last := c.udpLastFailLogNanos.Load()
+	if now-last < int64(30*time.Second) {
+		return
+	}
+	if !c.udpLastFailLogNanos.CompareAndSwap(last, now) {
+		return
+	}
+	log.Printf("[UDP] shared session dial failed: %v", err)
 }
 
 func (c *coreConfig) getActiveNode() string {
@@ -113,9 +171,9 @@ func (c *coreConfig) dialControl(network, address string, rawConn syscall.RawCon
 	return sockErr
 }
 
-func (c *coreConfig) dialUpstreamTCPNode(node string) (*net.TCPConn, error) {
+func (c *coreConfig) dialUpstreamTCPNode(node string, timeout time.Duration) (*net.TCPConn, error) {
 	d := &net.Dialer{
-		Timeout: c.timeout,
+		Timeout: timeout,
 		Control: c.dialControl,
 	}
 	conn, err := d.Dial("tcp", node)
@@ -157,12 +215,12 @@ func buildLeigodHandshake(user, pass string, cmd byte, atyp byte, addr []byte, p
 	return buf
 }
 
-func (c *coreConfig) handshakeLeigodNode(node string, cmd byte, atyp byte, addr []byte, port uint16) (*net.TCPConn, net.IP, uint16, error) {
-	up, err := c.dialUpstreamTCPNode(node)
+func (c *coreConfig) handshakeLeigodNode(node string, cmd byte, atyp byte, addr []byte, port uint16, timeout time.Duration) (*net.TCPConn, net.IP, uint16, error) {
+	up, err := c.dialUpstreamTCPNode(node, timeout)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("dial %s: %w", node, err)
 	}
-	_ = up.SetDeadline(time.Now().Add(c.timeout))
+	_ = up.SetDeadline(time.Now().Add(timeout))
 
 	req := buildLeigodHandshake(c.user, c.pass, cmd, atyp, addr, port)
 	if _, err := up.Write(req); err != nil {
@@ -230,9 +288,15 @@ func (c *coreConfig) handshakeLeigodNode(node string, cmd byte, atyp byte, addr 
 // handshakeLeigod tries the active node first, failing over to spare nodes on error.
 func (c *coreConfig) handshakeLeigod(cmd byte, atyp byte, addr []byte, port uint16) (*net.TCPConn, string, net.IP, uint16, error) {
 	nodes := c.allNodes()
+	// Bound the time spent on each dead node so failover cannot stall a new
+	// connection for len(nodes) * 10s.
+	attemptTimeout := c.timeout
+	if len(nodes) > 1 && attemptTimeout > 3*time.Second {
+		attemptTimeout = 3 * time.Second
+	}
 	var lastErr error
 	for _, node := range nodes {
-		up, bndIP, bndPort, err := c.handshakeLeigodNode(node, cmd, atyp, addr, port)
+		up, bndIP, bndPort, err := c.handshakeLeigodNode(node, cmd, atyp, addr, port, attemptTimeout)
 		if err == nil {
 			if node != c.getActiveNode() {
 				log.Printf("[FAILOVER] switched active node -> %s", node)
@@ -271,14 +335,24 @@ func (c *coreConfig) getOrDialUDPSession() (*net.UDPAddr, [6]byte, error) {
 	}
 	c.udpMu.RUnlock()
 
-	c.udpMu.Lock()
-	defer c.udpMu.Unlock()
+	// Single-flight the dial: concurrent packet bursts must not race
+	// multiple UDP_ASSOCIATE handshakes (the server keeps only the latest
+	// association, so racing losers invalidate the winner's token).
+	// udpMu itself is only held briefly, so readers are not blocked.
+	c.udpDialMu.Lock()
+	defer c.udpDialMu.Unlock()
+
+	c.udpMu.RLock()
 	if c.udpSess != nil && c.udpSess.alive {
-		return c.udpSess.relayAddr, c.udpSess.prefix, nil
+		ra, pfx := c.udpSess.relayAddr, c.udpSess.prefix
+		c.udpMu.RUnlock()
+		return ra, pfx, nil
 	}
+	c.udpMu.RUnlock()
 
 	upCtrl, node, bndIP, bndPort, err := c.handshakeLeigod(0x03, 0x01, []byte{0, 0, 0, 0}, 0)
 	if err != nil {
+		c.logUDPDialFailure(err)
 		return nil, [6]byte{}, err
 	}
 
@@ -308,17 +382,28 @@ func (c *coreConfig) getOrDialUDPSession() (*net.UDPAddr, [6]byte, error) {
 		return nil, [6]byte{}, fmt.Errorf("cannot resolve upstream IPv4 for %s", upHost)
 	}
 
-	sess := &udpSession{
+	newSess := &udpSession{
 		node:      node,
 		relayAddr: &net.UDPAddr{IP: relayIP, Port: int(bndPort)},
 		prefix:    buildLeigodUDPPrefix(bndIP4),
 		alive:     true,
 	}
-	c.udpSess = sess
-	log.Printf("[UDP] shared session ready: relay=%s token=%x", sess.relayAddr, bndIP4)
+
+	c.udpMu.Lock()
+	if c.udpSess != nil && c.udpSess.alive {
+		// Another goroutine finished dialing first; reuse its session.
+		existing := c.udpSess
+		c.udpMu.Unlock()
+		upCtrl.Close()
+		return existing.relayAddr, existing.prefix, nil
+	}
+	c.udpSess = newSess
+	c.udpMu.Unlock()
+
+	log.Printf("[UDP] shared session ready: relay=%s token=%x", newSess.relayAddr, bndIP4)
 
 	// Leigod intentionally closes TCP ctrl right after returning the relay port;
-	// drain passively and keep sess.alive = true for all subsequent flows.
+	// drain passively. A close here is expected and must not mark the session dead.
 	go func(ctrl *net.TCPConn) {
 		var tmp [16]byte
 		for {
@@ -329,14 +414,14 @@ func (c *coreConfig) getOrDialUDPSession() (*net.UDPAddr, [6]byte, error) {
 		}
 	}(upCtrl)
 
-	return sess.relayAddr, sess.prefix, nil
+	return newSess.relayAddr, newSess.prefix, nil
 }
 
 func (c *coreConfig) currentUDPSession(fallbackAddr *net.UDPAddr, fallbackPrefix [6]byte) (*net.UDPAddr, [6]byte) {
 	c.udpMu.RLock()
 	s := c.udpSess
 	c.udpMu.RUnlock()
-	if s != nil && s.relayAddr != nil {
+	if s != nil && s.alive && s.relayAddr != nil {
 		return s.relayAddr, s.prefix
 	}
 	return fallbackAddr, fallbackPrefix
@@ -355,6 +440,7 @@ func (c *coreConfig) copyXOR01Counted(dst io.Writer, src io.Reader, txCounter *a
 					txCounter.Add(int64(wn))
 				}
 				c.stats.txBytes.Add(int64(wn))
+				c.stats.accBytes.Add(int64(wn))
 			}
 			if werr != nil {
 				return
@@ -366,7 +452,7 @@ func (c *coreConfig) copyXOR01Counted(dst io.Writer, src io.Reader, txCounter *a
 	}
 }
 
-func (c *coreConfig) copyPlainCounted(dst io.Writer, src io.Reader, rxCounter *atomic.Int64) {
+func (c *coreConfig) copyPlainCounted(dst io.Writer, src io.Reader, rxCounter *atomic.Int64, acc bool) {
 	buf := make([]byte, 32*1024)
 	for {
 		n, rerr := src.Read(buf)
@@ -377,6 +463,9 @@ func (c *coreConfig) copyPlainCounted(dst io.Writer, src io.Reader, rxCounter *a
 					rxCounter.Add(int64(wn))
 				}
 				c.stats.rxBytes.Add(int64(wn))
+				if acc {
+					c.stats.accBytes.Add(int64(wn))
+				}
 			}
 			if werr != nil {
 				return
@@ -395,13 +484,15 @@ func resolveHostToATYP(host string) (byte, []byte, error) {
 		}
 		return 0x04, ip.To16(), nil
 	}
-	ips, err := net.DefaultResolver.LookupIP(context.Background(), "ip4", host)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 	if err == nil && len(ips) > 0 {
 		if ip4 := ips[0].To4(); ip4 != nil {
 			return 0x01, ip4, nil
 		}
 	}
-	ips, err = net.DefaultResolver.LookupIP(context.Background(), "ip", host)
+	ips, err = net.DefaultResolver.LookupIP(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {
 		return 0, nil, fmt.Errorf("resolve %s failed: %w", host, err)
 	}

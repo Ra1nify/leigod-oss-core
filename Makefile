@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=leigod-oss-core
-PKG_VERSION:=1.1.0
+PKG_VERSION:=1.2.4
 PKG_RELEASE:=1
 
 PKG_LICENSE:=Apache-2.0
@@ -20,7 +20,7 @@ define Package/leigod-oss-core
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Open-source TPROXY core & 5438 bridge for Leigod Accelerator
-  URL:=https://github.com/Ra1nify/leigod-oss-core
+  URL:=https://github.com/leigod-oss/leigod-oss-core
   DEPENDS:=$(GO_ARCH_DEPENDS)
 endef
 

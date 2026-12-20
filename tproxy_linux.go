@@ -184,6 +184,8 @@ func (c *coreConfig) startTProxyServer(stopCh <-chan struct{}) (net.Listener, *n
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
+				// Back off on persistent errors (e.g. EMFILE) instead of spinning.
+				time.Sleep(100 * time.Millisecond)
 				continue
 			}
 			go c.handleTProxyTCP(conn.(*net.TCPConn))
@@ -244,6 +246,7 @@ func (c *coreConfig) startTProxyServer(stopCh <-chan struct{}) (net.Listener, *n
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}
+				time.Sleep(100 * time.Millisecond)
 				continue
 			}
 			if n <= 0 || clientAddr == nil {
@@ -324,6 +327,8 @@ func (c *coreConfig) startTProxyServer(stopCh <-chan struct{}) (net.Listener, *n
 							if wn > 0 {
 								s.ce.download.Add(int64(wn))
 								c.stats.rxBytes.Add(int64(wn))
+								c.stats.accBytes.Add(int64(wn))
+								c.stats.udpAccBytes.Add(int64(wn))
 							}
 						}
 					}(sess)
@@ -331,17 +336,25 @@ func (c *coreConfig) startTProxyServer(stopCh <-chan struct{}) (net.Listener, *n
 			}
 
 			sess.touch()
+			// Always use the current shared session: node failover may have
+			// replaced the relay address and prefix since this flow started.
+			curRelay, curPrefix := c.currentUDPSession(relayAddr, prefix)
 			// Build 6-byte Leigod prefix + 10-byte standard SOCKS5 UDP IPv4 header + payload
-			copy(out[0:6], prefix[:])
+			copy(out[0:6], curPrefix[:])
 			out[6], out[7], out[8], out[9] = 0, 0, 0, 0x01
 			copy(out[10:14], dstIP4)
 			binary.BigEndian.PutUint16(out[14:16], uint16(origDst.Port))
 			copy(out[16:16+n], buf[:n])
 
-			wn, _ := sess.upUDP.WriteToUDP(out[:16+n], relayAddr)
-			if wn > 0 {
+			wn, werr := sess.upUDP.WriteToUDP(out[:16+n], curRelay)
+			if werr != nil {
+				c.noteUDPWriteError()
+			} else if wn > 0 {
+				c.noteUDPWriteOK()
 				sess.ce.upload.Add(int64(n))
 				c.stats.txBytes.Add(int64(n))
+				c.stats.accBytes.Add(int64(n))
+				c.stats.udpAccBytes.Add(int64(n))
 			}
 		}
 	}()

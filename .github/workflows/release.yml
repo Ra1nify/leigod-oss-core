@@ -9,7 +9,7 @@ on:
       version:
         required: false
         default: ""
-        description: "Version string when triggered manually (e.g. v1.1.0; defaults to v<Makefile PKG_VERSION>)"
+        description: "Version string when triggered manually (e.g. v1.2.4; defaults to v<Makefile PKG_VERSION>)"
         type: string
       publish_release:
         required: false
@@ -76,7 +76,9 @@ jobs:
         run: |
           mkdir -p dist
           VER="${BUILD_VER}"
-          for target in "linux/arm64//linux-arm64" "linux/amd64//linux-amd64" "linux/arm/7/linux-armv7" "linux/mipsle/softfloat/linux-mipsle"; do
+          # Arch labels must match the target device's `apk --print-arch` /
+          # opkg architecture (OpenWrt), not the Go platform name.
+          for target in "linux/arm64//aarch64_cortex-a53" "linux/amd64//x86_64" "linux/arm/7/arm_cortex-a7_neon-vfpv4" "linux/mipsle/softfloat/mipsel_24kc"; do
             IFS='/' read -r goos goarch goarm label <<< "$target"
             out="dist/leigod-oss-core-${label}"
             if [ "$goarch" = "arm" ]; then

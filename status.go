@@ -33,6 +33,9 @@ type statsTracker struct {
 	accConns      atomic.Int64
 	bypassConns   atomic.Int64
 	fallbackConns atomic.Int64
+	blockConns    atomic.Int64
+	accBytes      atomic.Int64 // bytes relayed through the Leigod tunnel (ACC only, excludes bypass/fallback)
+	udpAccBytes   atomic.Int64 // ACC bytes carried over UDP (subset of accBytes)
 	seq           atomic.Uint64
 
 	mu    sync.RWMutex
@@ -93,6 +96,10 @@ func (c *coreConfig) startStatusAPI() (*http.Server, error) {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"version": version,
@@ -102,6 +109,10 @@ func (c *coreConfig) startStatusAPI() (*http.Server, error) {
 	})
 
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		relay := ""
 		c.udpMu.RLock()
@@ -114,35 +125,63 @@ func (c *coreConfig) startStatusAPI() (*http.Server, error) {
 		lrs1Allow := 0
 		lrs1Deny := 0
 		bypassCacheSz := 0
+		baseAllowMode := baseAllowOff
+		hostsMode := hostsIgnore
+		blockedRules := 0
+		cdnRedirectRules := 0
+		directCN := false
+		fakePingPort := 0
+		allowRules := 0
 		if c.routing != nil {
 			routingMode = c.routing.mode
 			tcpFb = c.routing.tcpFallback
 			lrs1Allow = c.routing.lrs1AllowCount
 			lrs1Deny = c.routing.lrs1DenyCount
 			bypassCacheSz = c.routing.bypassCacheSize()
+			baseAllowMode = c.routing.baseAllowMode
+			hostsMode = c.routing.hostsMode
+			blockedRules = len(c.routing.blockedRules)
+			cdnRedirectRules = c.routing.cdnRedirCount
+			directCN = c.routing.directCN
+			fakePingPort = c.routing.fakePingPort
+			allowRules = len(c.routing.allowRules)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"version":           version,
-			"core":              "leigod-oss-core",
-			"mode":              c.mode,
-			"routing_mode":      routingMode,
-			"tcp_fallback":      tcpFb,
-			"lrs1_allow_rules":  lrs1Allow,
-			"lrs1_deny_rules":   lrs1Deny,
-			"bypass_cache_size": bypassCacheSz,
-			"active_node":       c.getActiveNode(),
-			"udp_relay":         relay,
-			"tx_bytes":          c.stats.txBytes.Load(),
-			"rx_bytes":          c.stats.rxBytes.Load(),
-			"tcp_conns":         c.stats.tcpNum.Load(),
-			"udp_sessions":      c.stats.udpNum.Load(),
-			"acc_conns":         c.stats.accConns.Load(),
-			"bypass_conns":      c.stats.bypassConns.Load(),
-			"fallback_conns":    c.stats.fallbackConns.Load(),
+			"version":            version,
+			"core":               "leigod-oss-core",
+			"mode":               c.mode,
+			"routing_mode":       routingMode,
+			"tcp_fallback":       tcpFb,
+			"lrs1_allow_rules":   lrs1Allow,
+			"lrs1_deny_rules":    lrs1Deny,
+			"allow_rules":        allowRules,
+			"base_allow_mode":    baseAllowMode,
+			"hosts_mode":         hostsMode,
+			"blocked_rules":      blockedRules,
+			"cdn_redirect_rules": cdnRedirectRules,
+			"direct_cn":          directCN,
+			"fake_ping_port":     fakePingPort,
+			"bypass_cache_size":  bypassCacheSz,
+			"active_node":        c.getActiveNode(),
+			"udp_relay":          relay,
+			"tx_bytes":           c.stats.txBytes.Load(),
+			"rx_bytes":           c.stats.rxBytes.Load(),
+			"acc_bytes":          c.stats.accBytes.Load(),
+			"udp_acc_bytes":      c.stats.udpAccBytes.Load(),
+			"tcp_conns":          c.stats.tcpNum.Load(),
+			"udp_sessions":       c.stats.udpNum.Load(),
+			"acc_conns":          c.stats.accConns.Load(),
+			"bypass_conns":       c.stats.bypassConns.Load(),
+			"fallback_conns":     c.stats.fallbackConns.Load(),
+			"blocked_conns":      c.stats.blockConns.Load(),
 		})
 	})
 
 	mux.HandleFunc("/connections", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		c.stats.mu.RLock()
 		list := make([]map[string]any, 0, len(c.stats.conns))
@@ -179,7 +218,11 @@ func (c *coreConfig) startStatusAPI() (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Printf("[API] serve error: %v", err)

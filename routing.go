@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
 	"net"
 	"os"
 	"strconv"
@@ -22,6 +23,19 @@ const (
 	routingModeSmart  = "smart"
 	routingModeGeoIP  = "geoip"
 	routingModeGlobal = "global"
+
+	// Built-in allow list handling. The server is the source of truth:
+	// "off" uses only LRS1 rules, "fallback" adds the built-in list only when
+	// LRS1 produced no allow rules, "always" merges it unconditionally.
+	baseAllowOff      = "off"
+	baseAllowFallback = "fallback"
+	baseAllowAlways   = "always"
+
+	// Handling of LRS1 hosts= directives (domain -> 127.0.0.1 style entries,
+	// suspected to be local interception on the Windows client).
+	hostsIgnore = "ignore" // parse only, no routing effect
+	hostsBypass = "bypass" // treat hosts as deny (direct)
+	hostsBlock  = "block"  // reject locally without dialing
 
 	bypassCacheTTL     = 15 * time.Minute
 	bypassCacheMaxSize = 2048
@@ -180,13 +194,22 @@ type routingEngine struct {
 	mode        string
 	tcpFallback bool
 
-	customAllow []domainPattern
-	customDeny  []domainPattern
-	denyRules   []domainPattern
-	allowRules  []domainPattern
+	customAllow  []domainPattern
+	customDeny   []domainPattern
+	denyRules    []domainPattern
+	allowRules   []domainPattern
+	blockedRules []domainPattern
 
 	lrs1AllowCount int
 	lrs1DenyCount  int
+
+	baseAllowMode string
+	hostsMode     string
+	hostsCount    int
+	cdnRedirCount int
+	directCN      bool
+	directRaw     string
+	fakePingPort  int
 
 	bypassMu    sync.RWMutex
 	bypassCache map[string]time.Time
@@ -195,7 +218,29 @@ type routingEngine struct {
 	dnsCache map[string]dnsCacheEntry
 }
 
-func newRoutingEngine(mode string, tcpFallback bool, rulesPath string) *routingEngine {
+func normalizeBaseAllowMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case baseAllowFallback:
+		return baseAllowFallback
+	case baseAllowAlways:
+		return baseAllowAlways
+	default:
+		return baseAllowOff
+	}
+}
+
+func normalizeHostsMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case hostsBypass:
+		return hostsBypass
+	case hostsBlock:
+		return hostsBlock
+	default:
+		return hostsIgnore
+	}
+}
+
+func newRoutingEngine(mode string, tcpFallback bool, rulesPath string, baseAllowMode string, hostsMode string) *routingEngine {
 	m := strings.ToLower(strings.TrimSpace(mode))
 	switch m {
 	case routingModeSmart, routingModeGeoIP, routingModeGlobal:
@@ -203,10 +248,12 @@ func newRoutingEngine(mode string, tcpFallback bool, rulesPath string) *routingE
 		m = routingModeGeoIP
 	}
 	re := &routingEngine{
-		mode:        m,
-		tcpFallback: tcpFallback,
-		bypassCache: make(map[string]time.Time),
-		dnsCache:    make(map[string]dnsCacheEntry),
+		mode:          m,
+		tcpFallback:   tcpFallback,
+		baseAllowMode: normalizeBaseAllowMode(baseAllowMode),
+		hostsMode:     normalizeHostsMode(hostsMode),
+		bypassCache:   make(map[string]time.Time),
+		dnsCache:      make(map[string]dnsCacheEntry),
 	}
 
 	seenAllow := make(map[string]bool)
@@ -231,39 +278,80 @@ func newRoutingEngine(mode string, tcpFallback bool, rulesPath string) *routingE
 		return added
 	}
 
-	addTo(&re.allowRules, seenAllow, baseGameAllowDomains)
+	// The built-in CDN deny list is conservative (download traffic) and is
+	// always applied; only the built-in allow list is mode-dependent.
 	addTo(&re.denyRules, seenDeny, baseCDNDownloadDenyDomains)
 
+	lrs1AllowAdded := 0
 	if rulesPath != "" {
-		if err := re.loadRulesFile(rulesPath, seenAllow, seenDeny, addTo); err != nil {
+		n, err := re.loadRulesFile(rulesPath, seenAllow, seenDeny, addTo)
+		lrs1AllowAdded = n
+		if err != nil {
 			log.Printf("[ROUTING] load rules %s warning: %v", rulesPath, err)
 		}
 	}
 
+	switch re.baseAllowMode {
+	case baseAllowAlways:
+		addTo(&re.allowRules, seenAllow, baseGameAllowDomains)
+	case baseAllowFallback:
+		if lrs1AllowAdded == 0 {
+			log.Printf("[ROUTING] no LRS1 allow rules; falling back to built-in allow list")
+			addTo(&re.allowRules, seenAllow, baseGameAllowDomains)
+		}
+	}
+	if len(re.allowRules) == 0 {
+		log.Printf("[ROUTING] WARNING: no allow rules loaded (base_allow=%s); web traffic will bypass", re.baseAllowMode)
+	}
+	log.Printf("[ROUTING] mode=%s base_allow=%s hosts=%s lrs1_allow=%d lrs1_deny=%d cdn_redirect=%d hosts_seen=%d blocked=%d direct_cn=%v fake_ping_port=%d",
+		re.mode, re.baseAllowMode, re.hostsMode, re.lrs1AllowCount, re.lrs1DenyCount,
+		re.cdnRedirCount, re.hostsCount, len(re.blockedRules), re.directCN, re.fakePingPort)
+
 	return re
 }
 
-func parseLRS1Blob(blob string) (allow []string, deny []string, err error) {
+func (re *routingEngine) isBlockedHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || len(re.blockedRules) == 0 {
+		return false
+	}
+	return matchAny(re.blockedRules, h)
+}
+
+type lrs1Parsed struct {
+	allow          []string
+	deny           []string
+	hosts          []string
+	cdnRedirect    []string
+	directRaw      string
+	fakePingPort   int
+	hasFakePing    bool
+	unknownCount   int
+	unknownSamples []string
+}
+
+func parseLRS1Blob(blob string) (lrs1Parsed, error) {
+	var out lrs1Parsed
 	blob = strings.TrimSpace(blob)
 	if blob == "" {
-		return nil, nil, nil
+		return out, nil
 	}
 	var text string
-	if strings.HasPrefix(blob, "lrs1") {
+	if len(blob) >= 4 && strings.EqualFold(blob[:4], "lrs1") {
 		raw, decErr := base64.StdEncoding.DecodeString(blob[4:])
 		if decErr != nil {
-			return nil, nil, decErr
+			return out, decErr
 		}
 		zr, zErr := zlib.NewReader(bytes.NewReader(raw))
 		if zErr != nil {
-			return nil, nil, zErr
+			return out, zErr
 		}
-		out, rErr := io.ReadAll(io.LimitReader(zr, 2*1024*1024))
+		data, rErr := io.ReadAll(io.LimitReader(zr, 2*1024*1024))
 		_ = zr.Close()
 		if rErr != nil {
-			return nil, nil, rErr
+			return out, rErr
 		}
-		text = string(out)
+		text = string(data)
 	} else {
 		text = blob
 	}
@@ -281,6 +369,17 @@ func parseLRS1Blob(blob string) (allow []string, deny []string, err error) {
 		return res
 	}
 
+	noteUnknown := func(line string) {
+		out.unknownCount++
+		if len(out.unknownSamples) < 5 {
+			s := line
+			if len(s) > 80 {
+				s = s[:80]
+			}
+			out.unknownSamples = append(out.unknownSamples, s)
+		}
+	}
+
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -289,36 +388,104 @@ func parseLRS1Blob(blob string) (allow []string, deny []string, err error) {
 		lc := strings.ToLower(line)
 		switch {
 		case strings.HasPrefix(lc, "w="):
-			allow = append(allow, splitDomains(line[2:])...)
+			out.allow = append(out.allow, splitDomains(line[2:])...)
 		case strings.HasPrefix(lc, "sublinedomain="):
-			allow = append(allow, splitDomains(line[len("sublinedomain="):])...)
+			// Auxiliary acceleration (platform/login services required by the game).
+			out.allow = append(out.allow, splitDomains(line[len("sublinedomain="):])...)
 		case strings.HasPrefix(lc, "b="):
-			deny = append(deny, splitDomains(line[2:])...)
+			out.deny = append(out.deny, splitDomains(line[2:])...)
+		case strings.HasPrefix(lc, "hosts="):
+			// Format: hosts=domain:127.0.0.1;domain2:127.0.0.1
+			for _, tok := range strings.Split(line[len("hosts="):], ";") {
+				tok = strings.TrimSpace(tok)
+				if tok == "" {
+					continue
+				}
+				host := tok
+				if idx := strings.LastIndex(tok, ":"); idx > 0 {
+					host = tok[:idx]
+				}
+				host = strings.TrimSpace(host)
+				if host != "" && strings.Contains(host, ".") {
+					out.hosts = append(out.hosts, host)
+				}
+			}
+		case strings.HasPrefix(lc, "cdnredirectdomains="):
+			out.cdnRedirect = append(out.cdnRedirect, splitDomains(line[len("cdnredirectdomains="):])...)
+		case strings.HasPrefix(lc, "direct="):
+			out.directRaw = strings.TrimSpace(line[len("direct="):])
+		case strings.HasPrefix(lc, "fakepingport="):
+			v := strings.TrimSpace(line[len("fakepingport="):])
+			if n, perr := strconv.Atoi(v); perr == nil && n > 0 && n <= 65535 {
+				out.fakePingPort = n
+				out.hasFakePing = true
+			} else {
+				noteUnknown(line)
+			}
+		case strings.HasSuffix(lc, ".exe"):
+			// Process scope (Windows client only); the router matches by
+			// device MAC/IP, so process lines carry no routing meaning here.
+		default:
+			noteUnknown(line)
 		}
 	}
-	return allow, deny, nil
+	return out, nil
 }
 
-func (re *routingEngine) loadRulesFile(path string, seenAllow, seenDeny map[string]bool, addTo func(*[]domainPattern, map[string]bool, []string) int) error {
+func (re *routingEngine) loadRulesFile(path string, seenAllow, seenDeny map[string]bool, addTo func(*[]domainPattern, map[string]bool, []string) int) (int, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var payload rulesFilePayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return err
+		return 0, err
 	}
-	for _, blob := range payload.LRS1Blobs {
-		a, d, pErr := parseLRS1Blob(blob)
+	for i, blob := range payload.LRS1Blobs {
+		parsed, pErr := parseLRS1Blob(blob)
 		if pErr != nil {
+			log.Printf("[ROUTING] skip invalid lrs1 blob #%d: %v", i+1, pErr)
 			continue
 		}
-		re.lrs1AllowCount += addTo(&re.allowRules, seenAllow, a)
-		re.lrs1DenyCount += addTo(&re.denyRules, seenDeny, d)
+		added := addTo(&re.allowRules, seenAllow, parsed.allow)
+		re.lrs1AllowCount += added
+		re.lrs1DenyCount += addTo(&re.denyRules, seenDeny, parsed.deny)
+
+		// cdnredirectdomains: CDN-static domains are bypassed (deny/direct),
+		// e.g. community.akamai.steamstatic.com is served from Akamai edge.
+		if len(parsed.cdnRedirect) > 0 {
+			re.cdnRedirCount += addTo(&re.denyRules, seenDeny, parsed.cdnRedirect)
+		}
+
+		// hosts= directives: observed and counted always; routing effect
+		// depends on hostsMode.
+		if len(parsed.hosts) > 0 {
+			re.hostsCount += len(parsed.hosts)
+			switch re.hostsMode {
+			case hostsBypass:
+				addTo(&re.denyRules, seenDeny, parsed.hosts)
+			case hostsBlock:
+				addTo(&re.blockedRules, nil, parsed.hosts)
+			}
+		}
+
+		if parsed.directRaw != "" {
+			re.directRaw = parsed.directRaw
+			re.directCN = strings.HasSuffix(strings.ToLower(strings.TrimSpace(parsed.directRaw)), ":cn")
+		}
+		if parsed.hasFakePing {
+			// Passive compatibility: the port is recorded/exposed only.
+			// UDP to this port keeps flowing through the tunnel unchanged;
+			// no ping spoofing is synthesized.
+			re.fakePingPort = parsed.fakePingPort
+		}
+		if parsed.unknownCount > 0 {
+			log.Printf("[ROUTING] blob #%d: %d unhandled lines, e.g. %s", i+1, parsed.unknownCount, strings.Join(parsed.unknownSamples, " | "))
+		}
 	}
 	addTo(&re.customAllow, nil, payload.CustomAllow)
 	addTo(&re.customDeny, nil, payload.CustomDeny)
-	return nil
+	return re.lrs1AllowCount, nil
 }
 
 func isFakeIP(ip net.IP) bool {
@@ -365,11 +532,19 @@ func (re *routingEngine) addBypassCache(keys ...string) {
 				delete(re.bypassCache, k)
 			}
 		}
-		if len(re.bypassCache) >= bypassCacheMaxSize {
-			for k := range re.bypassCache {
-				delete(re.bypassCache, k)
+		// Evict the entries closest to expiry first (oldest insertions).
+		for len(re.bypassCache) >= bypassCacheMaxSize {
+			oldestKey := ""
+			var oldestExp time.Time
+			for k, v := range re.bypassCache {
+				if oldestKey == "" || v.Before(oldestExp) {
+					oldestKey, oldestExp = k, v
+				}
+			}
+			if oldestKey == "" {
 				break
 			}
+			delete(re.bypassCache, oldestKey)
 		}
 	}
 	for _, k := range keys {
@@ -387,7 +562,7 @@ func (re *routingEngine) bypassCacheSize() int {
 }
 
 // decideWeb evaluates a TCP 80/443 connection in Smart mode.
-// Returns "acc" or "bypass".
+// Returns "acc", "bypass" or "block".
 func (re *routingEngine) decideWeb(host, dstKey string, fakeIP bool) string {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h != "" && probeAlwaysAccHosts[h] {
@@ -401,6 +576,10 @@ func (re *routingEngine) decideWeb(host, dstKey string, fakeIP bool) string {
 		if matchAny(re.customDeny, h) {
 			return "bypass"
 		}
+	}
+	// hosts= entries in block mode refuse the connection locally.
+	if h != "" && re.isBlockedHost(h) {
+		return "block"
 	}
 	if re.isBypassCached(dstKey) || (h != "" && re.isBypassCached("sni:"+h)) {
 		return "bypass"
@@ -444,8 +623,8 @@ func parseTLSSNI(data []byte) string {
 	if data[5] != 0x01 {
 		return ""
 	}
-	pos := 9 // 5 (record) + 4 (handshake hdr)
-	pos += 2 // client version
+	pos := 9  // 5 (record) + 4 (handshake hdr)
+	pos += 2  // client version
 	pos += 32 // random
 	if pos >= len(data) {
 		return ""
@@ -575,8 +754,13 @@ func (c *coreConfig) resolveIPv4Via5438(host string) (net.IP, error) {
 	c.routing.dnsMu.RLock()
 	ent, ok := c.routing.dnsCache[h]
 	c.routing.dnsMu.RUnlock()
-	if ok && time.Now().Before(ent.exp) && ent.ip != nil {
-		return ent.ip, nil
+	if ok && ent.ip != nil {
+		if time.Now().Before(ent.exp) {
+			return ent.ip, nil
+		}
+		c.routing.dnsMu.Lock()
+		delete(c.routing.dnsCache, h)
+		c.routing.dnsMu.Unlock()
 	}
 
 	dnsServers := [][]byte{{8, 8, 8, 8}, {1, 1, 1, 1}}
@@ -619,9 +803,17 @@ func (c *coreConfig) resolveIPv4Via5438(host string) (net.IP, error) {
 		}
 		_ = up.Close()
 
-		ip4 := parseDNSRespA(resp)
+		ip4 := parseDNSRespA(resp, binary.BigEndian.Uint16(query[0:2]))
 		if ip4 != nil && !isFakeIP(ip4) {
 			c.routing.dnsMu.Lock()
+			if len(c.routing.dnsCache) > 1024 {
+				now := time.Now()
+				for k, e := range c.routing.dnsCache {
+					if now.After(e.exp) {
+						delete(c.routing.dnsCache, k)
+					}
+				}
+			}
 			if len(c.routing.dnsCache) > 2048 {
 				c.routing.dnsCache = make(map[string]dnsCacheEntry)
 			}
@@ -635,8 +827,9 @@ func (c *coreConfig) resolveIPv4Via5438(host string) (net.IP, error) {
 }
 
 func buildDNSQueryA(host string) []byte {
+	id := uint16(rand.Intn(1 << 16))
 	buf := make([]byte, 0, 64)
-	buf = append(buf, 0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+	buf = append(buf, byte(id>>8), byte(id), 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
 	for _, label := range strings.Split(strings.Trim(host, "."), ".") {
 		if len(label) == 0 || len(label) > 63 {
 			continue
@@ -648,8 +841,15 @@ func buildDNSQueryA(host string) []byte {
 	return buf
 }
 
-func parseDNSRespA(resp []byte) net.IP {
+func parseDNSRespA(resp []byte, wantID uint16) net.IP {
 	if len(resp) < 12 {
+		return nil
+	}
+	if binary.BigEndian.Uint16(resp[0:2]) != wantID {
+		return nil
+	}
+	if resp[2]&0x80 == 0 || resp[3]&0x0f != 0 {
+		// Not a response, or a non-zero rcode.
 		return nil
 	}
 	qd := int(binary.BigEndian.Uint16(resp[4:6]))
@@ -700,12 +900,12 @@ func (c *coreConfig) relayPlainDirect(client, direct *net.TCPConn, ce *connEntry
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		c.copyPlainCounted(direct, client, &ce.upload)
+		c.copyPlainCounted(direct, client, &ce.upload, false)
 		_ = direct.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
-		c.copyPlainCounted(client, direct, &ce.download)
+		c.copyPlainCounted(client, direct, &ce.download, false)
 		_ = client.CloseWrite()
 	}()
 	wg.Wait()
@@ -722,14 +922,14 @@ func (c *coreConfig) relayLeigodTCP(client, up *net.TCPConn, ce *connEntry) {
 	}()
 	go func() {
 		defer wg.Done()
-		c.copyPlainCounted(client, up, &ce.download)
+		c.copyPlainCounted(client, up, &ce.download, true)
 		_ = client.CloseWrite()
 	}()
 	wg.Wait()
 }
 
 // tryFallbackDirect replays firstChunk over a mark=0 direct/Nikki connection when 5438 rejects or drops at 0 bytes.
-func (c *coreConfig) tryFallbackDirect(client *net.TCPConn, origDstStr, srcIP, srcPort, dstIP string, origPort uint16, host string, firstChunk []byte) {
+func (c *coreConfig) tryFallbackDirect(client *net.TCPConn, origDstStr, srcIP, srcPort, dstIP string, origPort uint16, host string, firstChunk []byte, onEstablished func()) {
 	direct, err := c.dialDirectTCP(origDstStr)
 	if err != nil {
 		if c.verbose {
@@ -738,6 +938,9 @@ func (c *coreConfig) tryFallbackDirect(client *net.TCPConn, origDstStr, srcIP, s
 		return
 	}
 	defer direct.Close()
+	if onEstablished != nil {
+		onEstablished()
+	}
 
 	ce := c.stats.addConn("tcp", srcIP, srcPort, dstIP, strconv.Itoa(int(origPort)), host, "FALLBACK")
 	defer c.stats.removeConn(ce)
@@ -768,7 +971,11 @@ func (c *coreConfig) tryFallbackDirect(client *net.TCPConn, origDstStr, srcIP, s
 			c.stats.rxBytes.Add(int64(rn))
 		}
 		if rerr != nil {
-			return
+			var ne net.Error
+			if !(errors.As(rerr, &ne) && ne.Timeout()) {
+				return
+			}
+			// Read timeout: no early response, but the direct path may still work.
 		}
 	}
 	if c.verbose {
@@ -779,10 +986,33 @@ func (c *coreConfig) tryFallbackDirect(client *net.TCPConn, origDstStr, srcIP, s
 
 // handleSmartTCP executes Smart SNI routing, Fake-IP resolution, and TCP zero-byte-reply replay fallback.
 func (c *coreConfig) handleSmartTCP(client *net.TCPConn, srcIP, srcPort string, origIP net.IP, origPort uint16, knownHost string) {
+	c.handleSmartTCPNotify(client, srcIP, srcPort, origIP, origPort, knownHost, nil)
+}
+
+// handleSmartTCPNotify is handleSmartTCP with an optional callback invoked once
+// an upstream or direct connection has been established (used to defer the
+// SOCKS5 success reply until then).
+func (c *coreConfig) handleSmartTCPNotify(client *net.TCPConn, srcIP, srcPort string, origIP net.IP, origPort uint16, knownHost string, onEstablished func()) {
+	notify := func() {
+		if onEstablished != nil {
+			onEstablished()
+			onEstablished = nil
+		}
+	}
 	dstIPStr := origIP.String()
 	origDstStr := net.JoinHostPort(dstIPStr, strconv.Itoa(int(origPort)))
 	fakeIP := isFakeIP(origIP)
 	isWebPort := (origPort == 80 || origPort == 443)
+
+	// hosts= block mode: refuse immediately when the target host is known
+	// (bridge mode); web ports are re-checked after SNI sniffing below.
+	if kh := strings.ToLower(strings.TrimSpace(knownHost)); kh != "" && c.routing.isBlockedHost(kh) {
+		if c.verbose {
+			log.Printf("[BLOCK] %s (%s) blocked by hosts= rule", origDstStr, kh)
+		}
+		c.stats.blockConns.Add(1)
+		return
+	}
 
 	// 1. Non-web port Fake-IP or cached bypass -> immediate mark=0 bypass
 	if !isWebPort {
@@ -792,6 +1022,7 @@ func (c *coreConfig) handleSmartTCP(client *net.TCPConn, srcIP, srcPort string, 
 				return
 			}
 			defer direct.Close()
+			notify()
 			ce := c.stats.addConn("tcp", srcIP, srcPort, dstIPStr, strconv.Itoa(int(origPort)), knownHost, "BYPASS")
 			defer c.stats.removeConn(ce)
 			c.stats.bypassConns.Add(1)
@@ -838,6 +1069,13 @@ func (c *coreConfig) handleSmartTCP(client *net.TCPConn, srcIP, srcPort string, 
 	// 3. Evaluate Smart Web Routing on 80/443
 	if isWebPort {
 		decision := c.routing.decideWeb(host, origDstStr, fakeIP)
+		if decision == "block" {
+			if c.verbose {
+				log.Printf("[BLOCK] %s (%s) blocked by hosts= rule", origDstStr, host)
+			}
+			c.stats.blockConns.Add(1)
+			return
+		}
 		if decision == "bypass" {
 			direct, err := c.dialDirectTCP(origDstStr)
 			if err != nil {
@@ -847,6 +1085,7 @@ func (c *coreConfig) handleSmartTCP(client *net.TCPConn, srcIP, srcPort string, 
 				return
 			}
 			defer direct.Close()
+			notify()
 			ce := c.stats.addConn("tcp", srcIP, srcPort, dstIPStr, strconv.Itoa(int(origPort)), host, "BYPASS")
 			defer c.stats.removeConn(ce)
 			c.stats.bypassConns.Add(1)
@@ -870,14 +1109,14 @@ func (c *coreConfig) handleSmartTCP(client *net.TCPConn, srcIP, srcPort string, 
 			if realIP, rErr := c.resolveIPv4Via5438(host); rErr == nil && realIP != nil {
 				targetIP = realIP
 			} else if c.routing.tcpFallback {
-				c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk)
+				c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk, notify)
 				return
 			} else {
 				return
 			}
 		} else {
 			// Fake-IP with no SNI cannot be routed by 5438
-			c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk)
+			c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk, notify)
 			return
 		}
 	}
@@ -899,10 +1138,11 @@ func (c *coreConfig) handleSmartTCP(client *net.TCPConn, srcIP, srcPort string, 
 			log.Printf("[ACC-TCP] %s (%s) handshake failed: %v", origDstStr, host, err)
 		}
 		if c.routing.tcpFallback {
-			c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk)
+			c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk, notify)
 		}
 		return
 	}
+	notify()
 
 	// 6. Send buffered firstChunk and check for immediate zero-byte rejection (EOF/RST)
 	if len(firstChunk) > 0 {
@@ -913,23 +1153,33 @@ func (c *coreConfig) handleSmartTCP(client *net.TCPConn, srcIP, srcPort string, 
 		if _, werr := up.Write(enc); werr != nil {
 			_ = up.Close()
 			if c.routing.tcpFallback {
-				c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk)
+				c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk, notify)
 			}
 			return
 		}
 
-		// Wait for first response byte from 5438 before committing the connection
+		// Wait briefly for the first response byte from 5438 so a zero-byte
+		// rejection can fall back seamlessly, but never block the relay forever
+		// when the server simply takes longer to answer.
 		if c.routing.tcpFallback {
 			rbuf := make([]byte, 16*1024)
+			_ = up.SetReadDeadline(time.Now().Add(2 * time.Second))
 			rn, rerr := up.Read(rbuf)
-			if rn == 0 && rerr != nil && time.Since(tSend) < 2*time.Second {
+			_ = up.SetReadDeadline(time.Time{})
+
+			timedOut := false
+			if rerr != nil {
+				var ne net.Error
+				timedOut = errors.As(rerr, &ne) && ne.Timeout()
+			}
+			if rn == 0 && rerr != nil && !timedOut {
 				// Server closed/reset with 0 bytes returned -> seamless fallback to mark=0!
 				_ = up.Close()
 				if c.verbose {
 					log.Printf("[FALLBACK] 5438 zero-byte drop on %s (%s) in %dms -> retrying mark=0",
 						origDstStr, host, time.Since(tSend).Milliseconds())
 				}
-				c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk)
+				c.tryFallbackDirect(client, origDstStr, srcIP, srcPort, dstIPStr, origPort, host, firstChunk, notify)
 				return
 			}
 			ce := c.stats.addConn("tcp", srcIP, srcPort, targetIP.String(), strconv.Itoa(int(origPort)), host, "ACC")
@@ -944,9 +1194,6 @@ func (c *coreConfig) handleSmartTCP(client *net.TCPConn, srcIP, srcPort string, 
 				}
 				ce.download.Add(int64(rn))
 				c.stats.rxBytes.Add(int64(rn))
-			}
-			if rerr != nil {
-				return
 			}
 			c.relayLeigodTCP(client, up, ce)
 			return

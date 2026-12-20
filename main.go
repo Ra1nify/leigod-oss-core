@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var version = "v1.1.0"
+var version = "v1.2.4"
 
 func runSelfTest(socks5Addr string) error {
 	// 1. TCP CONNECT test to ip-api.com:80
@@ -96,7 +96,11 @@ func runSelfTest(socks5Addr string) error {
 				time.Sleep(300 * time.Millisecond)
 			}
 		}
-		fmt.Printf("[SELFTEST %s] OK! %d/%d packets, avg_rtt=%dms\n", label, ok, count, totalMs/int64(ok))
+		avgMs := int64(0)
+		if ok > 0 {
+			avgMs = totalMs / int64(ok)
+		}
+		fmt.Printf("[SELFTEST %s] OK! %d/%d packets, avg_rtt=%dms\n", label, ok, count, avgMs)
 		return nil
 	}
 
@@ -124,6 +128,8 @@ func main() {
 	flag.StringVar(&cfg.routingMode, "routing", "smart", "routing mode: smart (SNI + lrs1 + raw game UDP), geoip (overseas all), or global")
 	flag.StringVar(&cfg.rulesPath, "rules", "", "optional JSON rules file containing lrs1_blobs, custom_allow, custom_deny")
 	flag.BoolVar(&cfg.tcpFallback, "tcp-fallback", true, "fallback blocked TCP connections (0-byte drop / handshake reject) to mark=0 direct/proxy")
+	flag.StringVar(&cfg.baseAllowMode, "base-allow", "off", "built-in allow list: off (server LRS1 only), fallback (only when LRS1 is empty), or always")
+	flag.StringVar(&cfg.hostsMode, "hosts-mode", "ignore", "LRS1 hosts= handling: ignore, bypass (direct/deny), or block (reject locally)")
 	flag.StringVar(&cfg.tproxyAddr, "tproxy", "0.0.0.0:17893", "TPROXY TCP+UDP listen address (mode=tproxy)")
 	flag.StringVar(&cfg.socks5Addr, "socks5", "127.0.0.1:17894", "local SOCKS5 listen address (used in bridge mode and exit-IP probe)")
 	flag.StringVar(&cfg.apiAddr, "api", "127.0.0.1:19093", "local HTTP status API address (empty to disable)")
@@ -138,10 +144,43 @@ func main() {
 	flag.BoolVar(&showVer, "version", false, "print version and exit")
 	flag.Parse()
 
+	if cfg.mark < 0 {
+		log.Fatalf("invalid -mark %d: must be >= 0", cfg.mark)
+	}
+	switch normalizeBaseAllowMode(cfg.baseAllowMode) {
+	case baseAllowFallback, baseAllowAlways:
+	default:
+		if strings.ToLower(strings.TrimSpace(cfg.baseAllowMode)) != baseAllowOff {
+			log.Fatalf("invalid -base-allow %q: want off, fallback, or always", cfg.baseAllowMode)
+		}
+	}
+	cfg.baseAllowMode = normalizeBaseAllowMode(cfg.baseAllowMode)
+	switch normalizeHostsMode(cfg.hostsMode) {
+	case hostsBypass, hostsBlock:
+	default:
+		if strings.ToLower(strings.TrimSpace(cfg.hostsMode)) != hostsIgnore {
+			log.Fatalf("invalid -hosts-mode %q: want ignore, bypass, or block", cfg.hostsMode)
+		}
+	}
+	cfg.hostsMode = normalizeHostsMode(cfg.hostsMode)
+
 	if showVer {
 		fmt.Printf("leigod-oss-core %s\n", version)
 		return
 	}
+
+	// Allow secrets to be passed via the environment instead of argv, where
+	// they would be visible in `ps` output.
+	if cfg.upstream == "" {
+		cfg.upstream = strings.TrimSpace(os.Getenv("LEIGOD_UPSTREAM"))
+	}
+	if cfg.user == "" {
+		cfg.user = os.Getenv("LEIGOD_USER")
+	}
+	if cfg.pass == "" {
+		cfg.pass = os.Getenv("LEIGOD_PASS")
+	}
+
 	if cfg.upstream == "" || cfg.user == "" || cfg.pass == "" {
 		log.Fatal("missing required flags: -upstream, -user, -pass")
 	}
@@ -155,7 +194,7 @@ func main() {
 	}
 	cfg.activeNode = cfg.upstream
 	cfg.stats = newStatsTracker()
-	cfg.routing = newRoutingEngine(cfg.routingMode, cfg.tcpFallback, cfg.rulesPath)
+	cfg.routing = newRoutingEngine(cfg.routingMode, cfg.tcpFallback, cfg.rulesPath, cfg.baseAllowMode, cfg.hostsMode)
 
 	if cfg.selftest {
 		cfg.mode = "bridge"
@@ -210,8 +249,9 @@ func main() {
 		}
 	}()
 
-	log.Printf("leigod-oss-core %s ready (mode=%s, routing=%s, tcp_fallback=%v, lrs1_allow=%d, lrs1_deny=%d, upstream=%s, spares=%d)",
-		version, cfg.mode, cfg.routing.mode, cfg.routing.tcpFallback, cfg.routing.lrs1AllowCount, cfg.routing.lrs1DenyCount, cfg.upstream, len(cfg.spares))
+	log.Printf("leigod-oss-core %s ready (mode=%s, routing=%s, tcp_fallback=%v, base_allow=%s, hosts=%s, lrs1_allow=%d, lrs1_deny=%d, upstream=%s, spares=%d, fake_ping_port=%d)",
+		version, cfg.mode, cfg.routing.mode, cfg.routing.tcpFallback, cfg.routing.baseAllowMode, cfg.routing.hostsMode,
+		cfg.routing.lrs1AllowCount, cfg.routing.lrs1DenyCount, cfg.upstream, len(cfg.spares), cfg.routing.fakePingPort)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
