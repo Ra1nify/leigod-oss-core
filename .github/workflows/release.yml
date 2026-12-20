@@ -25,10 +25,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.22'
 
@@ -100,7 +100,7 @@ jobs:
           (cd dist && sha256sum leigod-oss-core* > SHA256SUMS)
 
       - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: leigod-oss-core-${{ env.BUILD_VER }}
           path: |
@@ -110,7 +110,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: ${{ github.event_name == 'push' || inputs.publish_release }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.BUILD_VER }}
           files: |
