@@ -173,7 +173,7 @@ def build_ipk(binary_path: str, version: str, arch: str, out_dir: str) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", required=True)
-    ap.add_argument("--version", default="1.2.4")
+    ap.add_argument("--version", default="2.5.5")
     ap.add_argument("--arch", default="aarch64_generic")
     ap.add_argument("--format", choices=["apk", "ipk", "both"], default="both")
     ap.add_argument("--out", default="dist")

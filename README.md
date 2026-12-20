@@ -104,7 +104,7 @@ go build -trimpath -ldflags="-s -w" -o leigod-oss-core .
 
 # 交叉编译到 OpenWrt 路由器
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
-  go build -trimpath -ldflags="-s -w -X main.version=v1.2.4" -o leigod-oss-core .
+  go build -trimpath -ldflags="-s -w -X main.version=v2.5.5" -o leigod-oss-core .
 ```
 
 ## 打包
@@ -113,7 +113,7 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
 - **无需 SDK 的 APK/IPK**：`build_pkg.py` 生成 OpenWrt 25.12 `apk` 与 22.03-24.10 `opkg` 包：
 
 ```sh
-python3 build_pkg.py --binary leigod-oss-core --version 1.2.4 \
+python3 build_pkg.py --binary leigod-oss-core --version 2.5.5 \
   --arch aarch64_cortex-a53 --format both --out dist
 ```
 

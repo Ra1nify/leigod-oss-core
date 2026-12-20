@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=leigod-oss-core
-PKG_VERSION:=1.2.4
+PKG_VERSION:=2.5.5
 PKG_RELEASE:=1
 
 PKG_LICENSE:=Apache-2.0

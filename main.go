@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var version = "v1.2.4"
+var version = "v2.5.5"
 
 func runSelfTest(socks5Addr string) error {
 	// 1. TCP CONNECT test to ip-api.com:80
